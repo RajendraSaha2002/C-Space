@@ -2,14 +2,16 @@
 #define MAINWINDOW_H
 
 #include <QMainWindow>
-#include <QTableWidget>
-#include <QLineEdit>
-#include <QProgressBar>
-#include <QPushButton>
-#include <QTextEdit>
+#include <QTimer>
 #include <QLabel>
-#include <QDragEnterEvent>
-#include <QDropEvent>
+#include <QPushButton>
+#include <QProgressBar>
+
+// Qt 6 Chart Includes
+#include <QChartView>
+#include <QChart>
+#include <QLineSeries>
+#include <QValueAxis>
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -18,31 +20,54 @@ public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override = default;
 
-protected:
-    void dragEnterEvent(QDragEnterEvent *event) override;
-    void dropEvent(QDropEvent *event) override;
-
 private slots:
-    void on_password_changed(const QString& text);
-    void on_encrypt_clicked();
-    void on_decrypt_clicked();
-    void on_clear_clicked();
+    void on_sample_tick();
+    void on_toggle_monitor();
+    void on_calibrate_baseline();
+    void on_inject_anomaly();
 
 private:
     void setup_ui();
-    void add_file_entry(const QString& path);
-    int calculate_password_strength(const QString& pass);
+    void setup_charts();
+    void update_alert_panel(double entropy, double chi_sq);
 
-    // --- Member Variables (Required for mainwindow.cpp) ---
-    QTableWidget* m_fileTable;
-    QLineEdit* m_passEdit;
-    QProgressBar* m_strengthMeter;
-    QLabel* m_strengthLabel;
-    QProgressBar* m_progressBar;
-    QPushButton* m_encryptBtn;
-    QPushButton* m_decryptBtn;
-    QPushButton* m_clearBtn;
-    QTextEdit* m_logConsole;
+    QTimer* m_sampleTimer;
+    bool m_isRunning = false;
+    bool m_anomalyInjected = false;
+    int m_anomalyTicksRemaining = 0;
+
+    // Baseline stats
+    bool m_isCalibrating = false;
+    int m_calibrationTicks = 0;
+    std::vector<double> m_calibrationData;
+    double m_baselineEntropyMean = 7.50;
+    double m_baselineEntropyThreshold = 6.20;
+
+    // Metrics UI
+    QLabel* m_entropyValLabel;
+    QLabel* m_chiSquareValLabel;
+    QLabel* m_jitterValLabel;
+    QLabel* m_alertBanner;
+    QLabel* m_dbStatusLabel;
+    QPushButton* m_toggleBtn;
+    QPushButton* m_calibrateBtn;
+    QPushButton* m_anomalyBtn;
+    QProgressBar* m_calibProgress;
+
+    // Charts UI
+    QChartView* m_entropyChartView;
+    QLineSeries* m_entropySeries;
+    QLineSeries* m_thresholdSeries;
+    QValueAxis* m_axisX_Entropy;
+    QValueAxis* m_axisY_Entropy;
+
+    QChartView* m_chiSquareChartView;
+    QLineSeries* m_chiSquareSeries;
+    QValueAxis* m_axisX_Chi;
+    QValueAxis* m_axisY_Chi;
+
+    int m_timeTick = 0;
+    const int MAX_POINTS = 60;
 };
 
 #endif // MAINWINDOW_H

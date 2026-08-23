@@ -1,242 +1,249 @@
 #include "mainwindow.h"
-#include "ascon128.h"
-#include "db_manager.h"
+#include "entropy_engine.h"
+#include "db_streamer.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QHeaderView>
-#include <QFileInfo>
+#include <QGroupBox>
 #include <QMessageBox>
-#include <QMimeData>
-#include <QApplication>
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     setup_ui();
-    setAcceptDrops(true);
-    setWindowTitle("ASCON-128 Cryptographic Desktop Vault");
-    resize(860, 640);
+    setup_charts();
 
-    // Connect to PostgreSQL (Update with your credentials if required)
-    DbManager::instance().connect_db("localhost", 5432, "vault_audit_db", "postgres", "postgres");
+    m_sampleTimer = new QTimer(this);
+    connect(m_sampleTimer, &QTimer::timeout, this, &MainWindow::on_sample_tick);
+
+    // Initialize PostgreSQL Connection
+    bool connected = DbStreamer::instance().connect_db("localhost", 5432, "postgres", "postgres", "postgres");
+    m_dbStatusLabel->setText(connected ? "PostgreSQL: Connected (Live Stream)" : "PostgreSQL: Offline (Local SQL Logging)");
+    m_dbStatusLabel->setStyleSheet(connected ? "color: #27AE60; font-weight: bold;" : "color: #E67E22; font-weight: bold;");
+
+    setWindowTitle("HIDS Real-Time Entropy & Jitter Monitor");
+    resize(1100, 800);
 }
 
 void MainWindow::setup_ui() {
     auto *central = new QWidget(this);
-    auto *rootLayout = new QVBoxLayout(central);
+    auto *mainLayout = new QVBoxLayout(central);
 
-    // Title Banner
-    auto *titleLabel = new QLabel("🛡️ ASCON-128 Hardware-Lightweight Desktop Vault", this);
-    titleLabel->setStyleSheet("font-size: 16px; font-weight: bold; padding: 6px; color: #2C3E50;");
-    rootLayout->addWidget(titleLabel);
+    // 1. Top Alert Banner
+    m_alertBanner = new QLabel("STATUS: NOMINAL (SYSTEM CALIBRATED)", this);
+    m_alertBanner->setAlignment(Qt::AlignCenter);
+    m_alertBanner->setFixedHeight(45);
+    m_alertBanner->setStyleSheet("background-color: #27AE60; color: white; font-size: 16px; font-weight: bold; border-radius: 4px;");
+    mainLayout->addWidget(m_alertBanner);
 
-    // File Table
-    m_fileTable = new QTableWidget(0, 4, this);
-    m_fileTable->setHorizontalHeaderLabels({"Status", "File Name", "Size (Bytes)", "Full Path"});
-    m_fileTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-    m_fileTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    rootLayout->addWidget(m_fileTable);
+    // 2. Telemetry Cards
+    auto *cardsLayout = new QHBoxLayout();
+    auto createCard = [this](const QString& title, QLabel*& valLabel) {
+        auto *box = new QGroupBox(title, this);
+        auto *l = new QVBoxLayout(box);
+        valLabel = new QLabel("0.00", box);
+        valLabel->setAlignment(Qt::AlignCenter);
+        valLabel->setStyleSheet("font-size: 22px; font-weight: bold; color: #2C3E50;");
+        l->addWidget(valLabel);
+        return box;
+    };
 
-    // Password & Strength Meter Layout
-    auto *passLayout = new QHBoxLayout();
-    passLayout->addWidget(new QLabel("Master Key:", this));
-    m_passEdit = new QLineEdit(this);
-    m_passEdit->setEchoMode(QLineEdit::Password);
-    m_passEdit->setPlaceholderText("Enter vault password...");
-    passLayout->addWidget(m_passEdit);
+    cardsLayout->addWidget(createCard("Shannon Entropy (bits/byte)", m_entropyValLabel));
+    cardsLayout->addWidget(createCard("Chi-Square (χ²) Statistic", m_chiSquareValLabel));
+    cardsLayout->addWidget(createCard("Timer Jitter (ns)", m_jitterValLabel));
+    mainLayout->addLayout(cardsLayout);
 
-    m_strengthMeter = new QProgressBar(this);
-    m_strengthMeter->setRange(0, 100);
-    m_strengthMeter->setValue(0);
-    m_strengthMeter->setTextVisible(false);
-    m_strengthMeter->setFixedWidth(120);
-    passLayout->addWidget(m_strengthMeter);
+    // 3. Control Panel Layout
+    auto *controlsLayout = new QHBoxLayout();
+    m_toggleBtn = new QPushButton("▶ Start HIDS Monitor", this);
+    m_calibrateBtn = new QPushButton("⚙ Run Baseline Calibration", this);
+    m_anomalyBtn = new QPushButton("⚡ Inject Entropy Anomaly", this);
+    m_toggleBtn->setStyleSheet("background-color: #2980B9; color: white; font-weight: bold; padding: 6px 14px;");
+    m_calibrateBtn->setStyleSheet("background-color: #8E44AD; color: white; font-weight: bold; padding: 6px 14px;");
+    m_anomalyBtn->setStyleSheet("background-color: #C0392B; color: white; font-weight: bold; padding: 6px 14px;");
 
-    m_strengthLabel = new QLabel("Strength: 0%", this);
-    passLayout->addWidget(m_strengthLabel);
-    rootLayout->addLayout(passLayout);
+    m_calibProgress = new QProgressBar(this);
+    m_calibProgress->setRange(0, 30);
+    m_calibProgress->setValue(0);
+    m_calibProgress->setVisible(false);
 
-    // Action Buttons
-    auto *btnLayout = new QHBoxLayout();
-    m_encryptBtn = new QPushButton("🔒 Lock / Encrypt File(s)", this);
-    m_decryptBtn = new QPushButton("🔓 Decrypt & Authenticate", this);
-    m_clearBtn = new QPushButton("Clear List", this);
-    m_encryptBtn->setStyleSheet("background-color: #27AE60; color: white; font-weight: bold; padding: 6px;");
-    m_decryptBtn->setStyleSheet("background-color: #2980B9; color: white; font-weight: bold; padding: 6px;");
+    controlsLayout->addWidget(m_toggleBtn);
+    controlsLayout->addWidget(m_calibrateBtn);
+    controlsLayout->addWidget(m_anomalyBtn);
+    controlsLayout->addWidget(m_calibProgress);
+    mainLayout->addLayout(controlsLayout);
 
-    btnLayout->addWidget(m_encryptBtn);
-    btnLayout->addWidget(m_decryptBtn);
-    btnLayout->addWidget(m_clearBtn);
-    rootLayout->addLayout(btnLayout);
+    // 4. Charts Area
+    m_entropyChartView = new QChartView(this);
+    m_chiSquareChartView = new QChartView(this);
+    m_entropyChartView->setRenderHint(QPainter::Antialiasing);
+    m_chiSquareChartView->setRenderHint(QPainter::Antialiasing);
 
-    // Progress Bar
-    m_progressBar = new QProgressBar(this);
-    m_progressBar->setRange(0, 100);
-    m_progressBar->setValue(0);
-    rootLayout->addWidget(m_progressBar);
+    mainLayout->addWidget(m_entropyChartView, 1);
+    mainLayout->addWidget(m_chiSquareChartView, 1);
 
-    // Console Log
-    m_logConsole = new QTextEdit(this);
-    m_logConsole->setReadOnly(true);
-    m_logConsole->setMaximumHeight(130);
-    m_logConsole->setStyleSheet("background-color: #1E1E1E; color: #00FF66; font-family: monospace;");
-    rootLayout->addWidget(m_logConsole);
+    // 5. Bottom Status Bar
+    m_dbStatusLabel = new QLabel("PostgreSQL: Initializing...", this);
+    mainLayout->addWidget(m_dbStatusLabel);
 
     setCentralWidget(central);
 
-    connect(m_passEdit, &QLineEdit::textChanged, this, &MainWindow::on_password_changed);
-    connect(m_encryptBtn, &QPushButton::clicked, this, &MainWindow::on_encrypt_clicked);
-    connect(m_decryptBtn, &QPushButton::clicked, this, &MainWindow::on_decrypt_clicked);
-    connect(m_clearBtn, &QPushButton::clicked, this, &MainWindow::on_clear_clicked);
+    connect(m_toggleBtn, &QPushButton::clicked, this, &MainWindow::on_toggle_monitor);
+    connect(m_calibrateBtn, &QPushButton::clicked, this, &MainWindow::on_calibrate_baseline);
+    connect(m_anomalyBtn, &QPushButton::clicked, this, &MainWindow::on_inject_anomaly);
 }
 
-void MainWindow::dragEnterEvent(QDragEnterEvent *event) {
-    if (event->mimeData()->hasUrls()) event->acceptProposedAction();
+void MainWindow::setup_charts() {
+    // Entropy Chart
+    auto *entropyChart = new QChart();
+    entropyChart->setTitle("Real-Time Shannon Entropy Stream (H)");
+    m_entropySeries = new QLineSeries();
+    m_entropySeries->setName("Timer-Jitter Entropy");
+    m_thresholdSeries = new QLineSeries();
+    m_thresholdSeries->setName("Anomaly Threshold");
+
+    QPen threshPen(Qt::red);
+    threshPen.setStyle(Qt::DashLine);
+    threshPen.setWidth(2);
+    m_thresholdSeries->setPen(threshPen);
+
+    entropyChart->addSeries(m_entropySeries);
+    entropyChart->addSeries(m_thresholdSeries);
+
+    m_axisX_Entropy = new QValueAxis();
+    m_axisY_Entropy = new QValueAxis();
+    m_axisX_Entropy->setRange(0, MAX_POINTS);
+    m_axisX_Entropy->setTitleText("Time Samples");
+    m_axisY_Entropy->setRange(0.0, 8.5);
+    m_axisY_Entropy->setTitleText("Bits per Byte");
+
+    entropyChart->addAxis(m_axisX_Entropy, Qt::AlignBottom);
+    entropyChart->addAxis(m_axisY_Entropy, Qt::AlignLeft);
+    m_entropySeries->attachAxis(m_axisX_Entropy);
+    m_entropySeries->attachAxis(m_axisY_Entropy);
+    m_thresholdSeries->attachAxis(m_axisX_Entropy);
+    m_thresholdSeries->attachAxis(m_axisY_Entropy);
+    m_entropyChartView->setChart(entropyChart);
+
+    // Chi-Square Chart
+    auto *chiChart = new QChart();
+    chiChart->setTitle("Chi-Square (χ²) Uniformity Metric");
+    m_chiSquareSeries = new QLineSeries();
+    m_chiSquareSeries->setName("χ² Stat");
+    QPen chiPen(QColor(230, 126, 34));
+    chiPen.setWidth(2);
+    m_chiSquareSeries->setPen(chiPen);
+
+    chiChart->addSeries(m_chiSquareSeries);
+    m_axisX_Chi = new QValueAxis();
+    m_axisY_Chi = new QValueAxis();
+    m_axisX_Chi->setRange(0, MAX_POINTS);
+    m_axisX_Chi->setTitleText("Time Samples");
+    m_axisY_Chi->setRange(0.0, 1500.0);
+    m_axisY_Chi->setTitleText("χ² Value");
+
+    chiChart->addAxis(m_axisX_Chi, Qt::AlignBottom);
+    chiChart->addAxis(m_axisY_Chi, Qt::AlignLeft);
+    m_chiSquareSeries->attachAxis(m_axisX_Chi);
+    m_chiSquareSeries->attachAxis(m_axisY_Chi);
+    m_chiSquareChartView->setChart(chiChart);
 }
 
-void MainWindow::dropEvent(QDropEvent *event) {
-    for (const QUrl &url : event->mimeData()->urls()) {
-        add_file_entry(url.toLocalFile());
-    }
-}
-
-void MainWindow::add_file_entry(const QString& path) {
-    QFileInfo info(path);
-    if (!info.exists()) return;
-
-    int row = m_fileTable->rowCount();
-    m_fileTable->insertRow(row);
-
-    QString status = path.endsWith(".ascon") ? "🔒 Encrypted" : "🔓 Plaintext";
-    m_fileTable->setItem(row, 0, new QTableWidgetItem(status));
-    m_fileTable->setItem(row, 1, new QTableWidgetItem(info.fileName()));
-    m_fileTable->setItem(row, 2, new QTableWidgetItem(QString::number(info.size())));
-    m_fileTable->setItem(row, 3, new QTableWidgetItem(path));
-}
-
-int MainWindow::calculate_password_strength(const QString& pass) {
-    int score = 0;
-    if (pass.length() >= 8) score += 30;
-    if (pass.length() >= 14) score += 20;
-    bool hasUpper = false, hasDigit = false, hasSpecial = false;
-    for (QChar c : pass) {
-        if (c.isUpper()) hasUpper = true;
-        if (c.isDigit()) hasDigit = true;
-        if (!c.isLetterOrNumber()) hasSpecial = true;
-    }
-    if (hasUpper) score += 15;
-    if (hasDigit) score += 15;
-    if (hasSpecial) score += 20;
-    return std::min(score, 100);
-}
-
-void MainWindow::on_password_changed(const QString& text) {
-    int strength = calculate_password_strength(text);
-    m_strengthMeter->setValue(strength);
-    m_strengthLabel->setText(QString("Strength: %1%").arg(strength));
-
-    if (strength < 40) {
-        m_strengthMeter->setStyleSheet("QProgressBar::chunk { background-color: #E74C3C; }");
-    } else if (strength < 75) {
-        m_strengthMeter->setStyleSheet("QProgressBar::chunk { background-color: #F39C12; }");
+void MainWindow::on_toggle_monitor() {
+    if (!m_isRunning) {
+        m_sampleTimer->start(200); // 5 Hz telemetry sampling rate
+        m_toggleBtn->setText("⏹ Stop HIDS Monitor");
+        m_toggleBtn->setStyleSheet("background-color: #7F8C8D; color: white; font-weight: bold;");
+        m_isRunning = true;
     } else {
-        m_strengthMeter->setStyleSheet("QProgressBar::chunk { background-color: #27AE60; }");
+        m_sampleTimer->stop();
+        m_toggleBtn->setText("▶ Start HIDS Monitor");
+        m_toggleBtn->setStyleSheet("background-color: #2980B9; color: white; font-weight: bold;");
+        m_isRunning = false;
     }
 }
 
-void MainWindow::on_encrypt_clicked() {
-    QString pass = m_passEdit->text();
-    if (pass.isEmpty()) {
-        QMessageBox::warning(this, "Key Required", "Please enter a vault password first.");
-        return;
-    }
-    auto key = Ascon128::derive_key_from_password(pass.toStdString());
-
-    for (int r = 0; r < m_fileTable->rowCount(); ++r) {
-        QString path = m_fileTable->item(r, 3)->text();
-        if (path.endsWith(".ascon")) continue;
-
-        QFile in(path);
-        if (!in.open(QIODevice::ReadOnly)) continue;
-        QByteArray data = in.readAll();
-        in.close();
-
-        std::vector<uint8_t> plain(data.begin(), data.end());
-        auto nonce = Ascon128::generate_random_nonce();
-        auto result = Ascon128::encrypt(plain, key, nonce);
-
-        // Header: [16 bytes NONCE] + [16 bytes TAG] + [CIPHERTEXT]
-        QString outPath = path + ".ascon";
-        QFile out(outPath);
-        if (out.open(QIODevice::WriteOnly)) {
-            out.write(reinterpret_cast<const char*>(result.nonce.data()), 16);
-            out.write(reinterpret_cast<const char*>(result.tag.data()), 16);
-            out.write(reinterpret_cast<const char*>(result.ciphertext.data()), result.ciphertext.size());
-            out.close();
-        }
-
-        QString hash = QString::fromStdString(Ascon128::sha256_file_hash(path.toStdString()));
-        QString nonceHex = QString::fromStdString(Ascon128::to_hex(result.nonce.data(), 16));
-        QString tagHex = QString::fromStdString(Ascon128::to_hex(result.tag.data(), 16));
-
-        DbManager::instance().log_vault_action(hash, QFileInfo(path).fileName(), plain.size(),
-                                              "ENCRYPT", nonceHex, tagHex, "AUTHENTICATED");
-
-        m_fileTable->setItem(r, 0, new QTableWidgetItem("🔒 Encrypted"));
-        m_logConsole->append(QString("[ENCRYPTED] %1 -> Tag: %2").arg(QFileInfo(path).fileName(), tagHex));
-    }
-    m_progressBar->setValue(100);
+void MainWindow::on_calibrate_baseline() {
+    m_isCalibrating = true;
+    m_calibrationTicks = 0;
+    m_calibrationData.clear();
+    m_calibProgress->setVisible(true);
+    m_calibProgress->setValue(0);
+    if (!m_isRunning) on_toggle_monitor();
 }
 
-void MainWindow::on_decrypt_clicked() {
-    QString pass = m_passEdit->text();
-    if (pass.isEmpty()) {
-        QMessageBox::warning(this, "Key Required", "Please enter a vault password first.");
-        return;
+void MainWindow::on_inject_anomaly() {
+    m_anomalyInjected = true;
+    m_anomalyTicksRemaining = 25; // 5-second simulated attack
+}
+
+void MainWindow::on_sample_tick() {
+    std::vector<uint8_t> raw_samples;
+    if (m_anomalyInjected && m_anomalyTicksRemaining > 0) {
+        // Simulate low-entropy structured payload / hook tampering
+        raw_samples.resize(512);
+        for (size_t i = 0; i < 512; ++i) raw_samples[i] = static_cast<uint8_t>(i % 8);
+        m_anomalyTicksRemaining--;
+        if (m_anomalyTicksRemaining == 0) m_anomalyInjected = false;
+    } else {
+        raw_samples = EntropyEngine::collect_timer_jitter(512);
     }
-    auto key = Ascon128::derive_key_from_password(pass.toStdString());
 
-    for (int r = 0; r < m_fileTable->rowCount(); ++r) {
-        QString path = m_fileTable->item(r, 3)->text();
-        if (!path.endsWith(".ascon")) continue;
+    EntropySample sample = EntropyEngine::evaluate_stream(raw_samples);
 
-        QFile in(path);
-        if (!in.open(QIODevice::ReadOnly) || in.size() < 32) continue;
-
-        std::array<uint8_t, 16> nonce{};
-        std::array<uint8_t, 16> tag{};
-        in.read(reinterpret_cast<char*>(nonce.data()), 16);
-        in.read(reinterpret_cast<char*>(tag.data()), 16);
-        QByteArray cipherBytes = in.readAll();
-        in.close();
-
-        std::vector<uint8_t> cipher(cipherBytes.begin(), cipherBytes.end());
-        auto res = Ascon128::decrypt(cipher, key, nonce, tag);
-
-        QString origPath = path.left(path.length() - 6);
-        QString hash = QString::fromStdString(Ascon128::sha256_file_hash(path.toStdString()));
-        QString nonceHex = QString::fromStdString(Ascon128::to_hex(nonce.data(), 16));
-        QString tagHex = QString::fromStdString(Ascon128::to_hex(tag.data(), 16));
-
-        if (res.success) {
-            QFile out(origPath);
-            if (out.open(QIODevice::WriteOnly)) {
-                out.write(reinterpret_cast<const char*>(res.ciphertext.data()), res.ciphertext.size());
-                out.close();
-            }
-            DbManager::instance().log_vault_action(hash, QFileInfo(path).fileName(), cipher.size(),
-                                                  "DECRYPT", nonceHex, tagHex, "AUTHENTICATED");
-            m_fileTable->setItem(r, 0, new QTableWidgetItem("🔓 Verified"));
-            m_logConsole->append(QString("[DECRYPTED & AUTHENTICATED] %1").arg(QFileInfo(path).fileName()));
-        } else {
-            DbManager::instance().log_vault_action(hash, QFileInfo(path).fileName(), cipher.size(),
-                                                  "DECRYPT", nonceHex, tagHex, "FAILED");
-            m_fileTable->setItem(r, 0, new QTableWidgetItem("❌ Auth Fail"));
-            m_logConsole->append(QString("[AUTH ERROR] Invalid Tag or Password for %1").arg(QFileInfo(path).fileName()));
+    // Calibration Routine
+    if (m_isCalibrating) {
+        m_calibrationData.push_back(sample.shannon_entropy);
+        m_calibProgress->setValue(++m_calibrationTicks);
+        if (m_calibrationTicks >= 30) {
+            m_isCalibrating = false;
+            m_calibProgress->setVisible(false);
+            double sum = std::accumulate(m_calibrationData.begin(), m_calibrationData.end(), 0.0);
+            m_baselineEntropyMean = sum / m_calibrationData.size();
+            m_baselineEntropyThreshold = m_baselineEntropyMean - 1.20;
+            QMessageBox::information(this, "Calibration Complete",
+                                     QString("Baseline Calibrated!\nMean Entropy: %1 bits\nThreshold: %2 bits")
+                                     .arg(m_baselineEntropyMean, 0, 'f', 2)
+                                     .arg(m_baselineEntropyThreshold, 0, 'f', 2));
         }
     }
-    m_progressBar->setValue(100);
+
+    // Update Numerical Cards
+    m_entropyValLabel->setText(QString::number(sample.shannon_entropy, 'f', 4));
+    m_chiSquareValLabel->setText(QString::number(sample.chi_square, 'f', 2));
+    m_jitterValLabel->setText(QString::number(sample.mean_jitter_ns, 'f', 2));
+
+    // Update Alert Banner and Status
+    update_alert_panel(sample.shannon_entropy, sample.chi_square);
+
+    bool isAnomaly = (sample.shannon_entropy < m_baselineEntropyThreshold) || (sample.chi_square > 800.0);
+    QString alertLevel = isAnomaly ? (sample.shannon_entropy < 4.0 ? "CRITICAL" : "WARNING") : "NORMAL";
+
+    // Stream Telemetry to PostgreSQL
+    DbStreamer::instance().stream_telemetry(sample, alertLevel, isAnomaly);
+
+    // Scroll Charts
+    m_timeTick++;
+    m_entropySeries->append(m_timeTick, sample.shannon_entropy);
+    m_thresholdSeries->append(m_timeTick, m_baselineEntropyThreshold);
+    m_chiSquareSeries->append(m_timeTick, sample.chi_square);
+
+    if (m_entropySeries->count() > MAX_POINTS) {
+        m_entropySeries->remove(0);
+        m_thresholdSeries->remove(0);
+        m_chiSquareSeries->remove(0);
+        m_axisX_Entropy->setRange(m_timeTick - MAX_POINTS, m_timeTick);
+        m_axisX_Chi->setRange(m_timeTick - MAX_POINTS, m_timeTick);
+    }
 }
 
-void MainWindow::on_clear_clicked() {
-    m_fileTable->setRowCount(0);
-    m_progressBar->setValue(0);
+void MainWindow::update_alert_panel(double entropy, double chi_sq) {
+    if (entropy < m_baselineEntropyThreshold || chi_sq > 800.0) {
+        m_alertBanner->setText(QString("🚨 CRITICAL ANOMALY DETECTED: ENTROPY DROP (%1) / CHI-SQ SPIKE (%2)")
+                               .arg(entropy, 0, 'f', 2).arg(chi_sq, 0, 'f', 1));
+        m_alertBanner->setStyleSheet("background-color: #C0392B; color: white; font-size: 16px; font-weight: bold; border-radius: 4px;");
+    } else if (entropy < (m_baselineEntropyThreshold + 0.5)) {
+        m_alertBanner->setText("⚠️ WARNING: ELEVATED JITTER VARIANCE DETECTED");
+        m_alertBanner->setStyleSheet("background-color: #F39C12; color: white; font-size: 16px; font-weight: bold; border-radius: 4px;");
+    } else {
+        m_alertBanner->setText("🛡️ STATUS: NOMINAL (HARDWARE ENTROPY HEALTHY)");
+        m_alertBanner->setStyleSheet("background-color: #27AE60; color: white; font-size: 16px; font-weight: bold; border-radius: 4px;");
+    }
 }
